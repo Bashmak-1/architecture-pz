@@ -1,0 +1,126 @@
+using Microsoft.AspNetCore.Hosting;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using ArchPZ.Application.Notifications;
+using ArchPZ.Application.Orders.Discounts;
+using ArchPZ.Application.Orders.EventHandlers;
+using ArchPZ.Domain.Common;
+using ArchPZ.Domain.Customers;
+using ArchPZ.Domain.Ordering;
+using ArchPZ.Domain.Ordering.Events;
+using Microsoft.AspNetCore.Mvc.Testing;
+
+// Smoke-перевірка етапу pz3: спочатку чиста доменна модель, потім сценарій через справжній HTTP-конвеєр.
+// Явний клас замість top-level: інакше тип Program цього проєкту затьмарює Program з WebApi.
+public static class Checks
+{
+    public static async Task<int> Main()
+    {
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        var failures = 0;
+        void Check(bool condition, string name)
+        {
+            Console.WriteLine($"{(condition ? "PASS" : "FAIL")}: {name}");
+            if (!condition) failures++;
+        }
+        void Reject(Action action, string name)
+        {
+            try { action(); }
+            catch (DomainRuleException) { Check(true, name); return; }
+            Check(false, name);
+        }
+
+        // --- Domain ---
+        Reject(() => new Money(-1), "Money: від'ємна сума відхиляється");
+        Check(new Money(10) == new Money(10.00m), "Money: рівність за значенням");
+        Reject(() => Order.Create(Guid.NewGuid(), [], DateTime.UtcNow), "Order: порожнє замовлення відхиляється");
+        Reject(() => new OrderItem("Книга", 0, new Money(10)), "OrderItem: кількість 0 відхиляється");
+        Reject(() => new Customer("Іван", "no-at-sign"), "Customer: некоректний email відхиляється");
+        var domainOrder = Order.Create(Guid.NewGuid(), [new OrderItem("Книга", 2, new Money(50))], DateTime.UtcNow);
+        Check(domainOrder.Total.Amount == 100m, "Order: Total = сума позицій");
+        Check(domainOrder.DomainEvents.OfType<OrderCreated>().Count() == 1, "Order.Create породжує подію OrderCreated");
+        domainOrder.Cancel();
+        Reject(() => domainOrder.Cancel(), "Order: повторне скасування відхиляється");
+
+        // --- SOLID: OCP (нове правило без зміни DiscountPolicy), DIP (підміна залежностей у тесті) ---
+        var big = Order.Create(Guid.NewGuid(), [new OrderItem("Сервер", 1, new Money(6000))], DateTime.UtcNow);
+        var policy = new DiscountPolicy([new VolumeDiscountRule(), new LargeOrderDiscountRule()]);
+        Check(policy.Calculate(big).Amount == 600m, "DiscountPolicy: 10% від 6000 (поведінка збережена)");
+        Check(new DiscountPolicy([new VolumeDiscountRule(), new LargeOrderDiscountRule()]).Calculate(domainOrder).Amount == 0m, "DiscountPolicy: без знижки до 1000");
+        Check(new DiscountPolicy([new FixedRule()]).Calculate(big).Amount == 42m, "OCP: нове правило підключено без зміни політики");
+        var fake = new FakeSender();
+        await new OrderCreatedNotificationHandler(fake).HandleAsync(new ArchPZ.Domain.Ordering.Events.OrderCreated(Guid.NewGuid(), Guid.NewGuid(), DateTime.UtcNow), CancellationToken.None);
+        Check(fake.Calls == 1, "DIP: обробник працює з підробним INotificationSender");
+
+        // --- HTTP (WebApi у пам'яті, тимчасова БД) ---
+        var dbFile = Path.Combine(Path.GetTempPath(), $"archpz-check-{Guid.NewGuid():N}.db");
+        Environment.SetEnvironmentVariable("Database__Path", dbFile);
+        try
+        {
+            await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b => b.UseContentRoot(WebApiRoot()));
+            var client = factory.CreateClient();
+
+            var customerResponse = await client.PostAsJsonAsync("/customers", new { name = "Олена", email = "olena@example.com" });
+            Check(customerResponse.StatusCode == HttpStatusCode.Created, "POST /customers -> 201");
+            var customerId = (await customerResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+            var items = new[]
+            {
+                new { productName = "Клавіатура", quantity = 2, unitPrice = 600m },
+                new { productName = "Миша", quantity = 1, unitPrice = 100m }
+            };
+            var original = Console.Out;
+        var captured = new StringWriter();
+        Console.SetOut(captured);
+        var created = await client.PostAsJsonAsync("/orders", new { customerId, items });
+        Console.SetOut(original);
+        var output = captured.ToString();
+        Check(output.Contains("[EMAIL]"), "Обробник сповіщення відпрацював на OrderCreated");
+        Check(output.Contains("[AUDIT]"), "Обробник аудиту відпрацював на OrderCreated");
+            Check(created.StatusCode == HttpStatusCode.Created, "POST /orders -> 201");
+            var body = await created.Content.ReadFromJsonAsync<JsonElement>();
+            var orderId = body.GetProperty("id").GetGuid();
+            // 1300 -> знижка 5% = 65 -> разом 1235
+            Check(body.GetProperty("total").GetProperty("amount").GetDecimal() == 1235m, "Знижка 5% застосована: total = 1235");
+
+            var fetched = await client.GetAsync($"/orders/{orderId}");
+            Check(fetched.StatusCode == HttpStatusCode.OK, "GET /orders/{id} -> 200");
+            Check((await client.GetAsync($"/orders/{Guid.NewGuid()}")).StatusCode == HttpStatusCode.NotFound, "GET невідомого -> 404");
+
+            var unknownCustomer = await client.PostAsJsonAsync("/orders", new { customerId = Guid.NewGuid(), items });
+            Check(unknownCustomer.StatusCode == HttpStatusCode.NotFound, "Замовлення для невідомого клієнта -> 404");
+            var badQty = await client.PostAsJsonAsync("/orders", new { customerId, items = new[] { new { productName = "X", quantity = 0, unitPrice = 5m } } });
+            Check(badQty.StatusCode == HttpStatusCode.BadRequest, "Кількість 0 -> 400 (доменний інваріант)");
+
+            Check((await client.PostAsync($"/orders/{orderId}/cancel", null)).StatusCode == HttpStatusCode.NoContent, "Скасування -> 204");
+            Check((await client.PostAsync($"/orders/{orderId}/cancel", null)).StatusCode == HttpStatusCode.BadRequest, "Повторне скасування -> 400");
+        }
+        finally
+        {
+            foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(dbFile) + "*")) try { File.Delete(f); } catch { }
+        }
+
+        Console.WriteLine(failures == 0 ? "ALL CHECKS PASSED" : $"{failures} CHECK(S) FAILED");
+        return failures == 0 ? 0 : 1;
+    }
+
+    // Папка проєкту WebApi: піднімаємося до .sln, бо дефолтна евристика Mvc.Testing очікує інший макет.
+    private static string WebApiRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !dir.GetFiles("*.sln").Any()) dir = dir.Parent;
+        return Path.Combine(dir!.FullName, "src", "ArchPZ.WebApi");
+    }
+
+    private sealed class FixedRule : IDiscountRule
+    {
+        public Money Calculate(Order order) => new(42);
+    }
+
+    private sealed class FakeSender : INotificationSender
+    {
+        public int Calls;
+        public void Send(string recipient, string subject, string body) => Calls++;
+    }
+}

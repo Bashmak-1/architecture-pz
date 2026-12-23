@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../ArchPZ.Domain/ArchPZ.Domain.csproj" />
+  </ItemGroup>
+</Project>

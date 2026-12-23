@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Консольна smoke-перевірка (як у зразку): піднімає справжній WebApi в пам'яті та проходить сценарій. -->
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/ArchPZ.WebApi/ArchPZ.WebApi.csproj" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="9.0.23" />
+  </ItemGroup>
+</Project>

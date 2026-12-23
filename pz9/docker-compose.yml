@@ -1,0 +1,47 @@
+name: archpz
+
+services:
+  api:
+    build: .
+    image: archpz-api:local
+    container_name: archpz-api
+    depends_on:
+      memcached:
+        condition: service_healthy
+    environment:
+      Memcached__Host: memcached
+      Memcached__Port: "11211"
+      Database__Path: /data/archpz.db
+    ports:
+      - "18080:8080"   # нестандартний хост-порт, щоб не конфліктувати з локальними 5098/5099
+    volumes:
+      - archpz-data:/data
+    healthcheck:
+      # у образі немає curl: перевіряємо HTTP через bash /dev/tcp (404 на неіснуючий id - теж ознака живого API)
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /orders/00000000-0000-0000-0000-000000000000 HTTP/1.0\r\n\r\n" >&3 && head -n1 <&3 | grep -q "HTTP/1.[01] [1-4]"'
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  memcached:
+    image: memcached:1.6.34-alpine
+    container_name: archpz-memcached
+    # порти НЕ публікуються: доступний лише api у мережі compose
+    expose:
+      - "11211"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 11211"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  archpz-data:
+    name: archpz-data
